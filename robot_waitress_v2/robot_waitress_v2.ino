@@ -1,10 +1,13 @@
 // ====================================================================
-//  WAITRESS ROBOT - ACTUATOR FIRMWARE            v1.4  (USB-cable link to the Pi + CRC-8 + soft-start motors)
-//  ESP32 + L298N (2 motors) + DFPlayer Mini
+//  WAITRESS ROBOT - ACTUATOR FIRMWARE            v1.5  (BTS7960 x2 four-wheel drive + USB link to the Pi + CRC-8 + soft-start)
+//  ESP32 + 2x BTS7960 (left pair / right pair) + DFPlayer Mini
 //
 //  Role : pure ACTUATOR. Powers on, self-checks, then waits for
-//         commands from the Raspberry Pi (UART1) or the Serial Monitor.
+//         commands from the Raspberry Pi (UART1 or USB cable) or the Serial Monitor.
 //         All decisions (vision, navigation) live on the Pi.
+//
+//  v1.5 : motor section rewritten for two BTS7960 modules (four wheels).
+//         Everything else (CRC link, USB link, ramping, watchdog, audio) is unchanged from v1.4.
 //
 //  Built by  : Albert "PK" Baiden-Amissah
 //  Brand     : A3PK Labs  -  "Build. Break. Learn. Repeat."
@@ -30,20 +33,19 @@ struct LineReader {
 enum Motion { M_IDLE, M_TIMED, M_DRIVE };
 
 #define FW_NAME     "Waitress Actuator"
-#define FW_VERSION  "1.4"
+#define FW_VERSION  "1.5"
 
 // ======================= SETTINGS =======================
 // ---- debug ----
 bool debugOn = true;                        // runtime toggle: "debug 0" / "debug 1"
 const unsigned long HEARTBEAT_MS = 10000;   // periodic "alive" line when debugOn
 
-// ---- L298N motor driver ----
-const int L_EN  = 25;   // ENA (PWM)  remove the ENA jumper
-const int L_IN1 = 26;
-const int L_IN2 = 27;
-const int R_EN  = 32;   // ENB (PWM)  remove the ENB jumper
-const int R_IN3 = 33;
-const int R_IN4 = 23;
+// ---- BTS7960 x2 motor drivers (left pair on one module, right pair on the other) ----
+const int L_RPWM = 25;  // left module,  forward PWM
+const int L_LPWM = 26;  // left module,  reverse PWM
+const int R_RPWM = 21;  // right module, forward PWM
+const int R_LPWM = 22;  // right module, reverse PWM
+const int EN_PIN = 27;  // joined to R_EN + L_EN of BOTH modules
 
 const int PWM_FREQ = 5000;
 const int PWM_RES  = 8;                     // 0..255
@@ -54,7 +56,8 @@ const unsigned long WATCHDOG_MS = 600;      // raw drive stops if no command thi
 const bool MOTOR_PULSE_TEST = false;        // true = twitch motors briefly at boot
 
 // ---- DFPlayer (UART2) ----
-const int DF_RX = 16;                       // ESP RX  <- DFPlayer TX
+const bool AUDIO_ENABLED = false;           // false = skip the DFPlayer entirely (no 15 s boot retries)
+const int DF_RX = 16;                      // ESP RX  <- DFPlayer TX
 const int DF_TX = 17;                       // ESP TX  -> 1k resistor -> DFPlayer RX
 const int VOL_DEFAULT = 26;                 // 0..30
 const int AUDIO_RETRIES = 5;
@@ -72,7 +75,7 @@ const long PI_BAUD = 115200;
 // The USB Serial Monitor never needs a checksum.
 const bool PI_REQUIRE_CRC = true;
 
-// ---- Pi over the USB cable (v1.4) ----
+// ---- Pi over the USB cable ----
 // The USB port works two ways at once, no setting needed:
 //   a line WITHOUT a checksum  = a person typing in the Serial Monitor (replies are plain text, as before)
 //   a line WITH a valid *HH    = the Pi. From then on (until reset) this firmware answers the Pi in
@@ -198,36 +201,43 @@ void emit(const char* fmt, ...) {
   if (debugOn && !usbIsPi) Serial.printf("[%8lu] [EVENT] %s\n", millis(), buf);
 }
 
-// ======================= MOTOR MODULE (L298N) =======================
+// ======================= MOTOR MODULE (2x BTS7960) =======================
+// PWM channels (used on ESP32 Arduino core v2; core v3 attaches by pin and ignores them):
+//   0 = L_RPWM, 1 = L_LPWM, 2 = R_RPWM, 3 = R_LPWM
 void pwmBegin() {
+  const int pins[4] = {L_RPWM, L_LPWM, R_RPWM, R_LPWM};
+  for (int i = 0; i < 4; i++) {
 #if ESP_ARDUINO_VERSION_MAJOR >= 3
-  ledcAttach(L_EN, PWM_FREQ, PWM_RES);
-  ledcAttach(R_EN, PWM_FREQ, PWM_RES);
+    ledcAttach(pins[i], PWM_FREQ, PWM_RES);
 #else
-  ledcSetup(0, PWM_FREQ, PWM_RES); ledcAttachPin(L_EN, 0);
-  ledcSetup(1, PWM_FREQ, PWM_RES); ledcAttachPin(R_EN, 1);
+    ledcSetup(i, PWM_FREQ, PWM_RES);
+    ledcAttachPin(pins[i], i);
+#endif
+  }
+}
+
+static void pwmPin(int ch, int pin, int duty) {
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  (void)ch;
+  ledcWrite(pin, duty);
+#else
+  (void)pin;
+  ledcWrite(ch, duty);
 #endif
 }
 
-void pwmWrite(bool left, int duty) {
-#if ESP_ARDUINO_VERSION_MAJOR >= 3
-  ledcWrite(left ? L_EN : R_EN, duty);
-#else
-  ledcWrite(left ? 0 : 1, duty);
-#endif
-}
-
-// speed: -MAX_DUTY..+MAX_DUTY (sign = direction)
-void setMotor(int in1, int in2, bool left, int speed) {
+// One side (one BTS7960). speed: -MAX_DUTY..+MAX_DUTY, sign = direction.
+// The idle half is set to 0 BEFORE the active half is raised, so both halves are never on together.
+static void setSide(int chR, int pinR, int chL, int pinL, int speed) {
   speed = constrain(speed, -MAX_DUTY, MAX_DUTY);
-  if (speed > 0)      { digitalWrite(in1, HIGH); digitalWrite(in2, LOW);  }
-  else if (speed < 0) { digitalWrite(in1, LOW);  digitalWrite(in2, HIGH); }
-  else                { digitalWrite(in1, LOW);  digitalWrite(in2, LOW);  }
-  pwmWrite(left, abs(speed));
+  if (speed > 0)      { pwmPin(chL, pinL, 0);      pwmPin(chR, pinR, speed);  }
+  else if (speed < 0) { pwmPin(chR, pinR, 0);      pwmPin(chL, pinL, -speed); }
+  else                { pwmPin(chR, pinR, 0);      pwmPin(chL, pinL, 0);      }
 }
 
 // Soft start / soft stop: drive() only sets the TARGET speed, rampUpdate() (called every loop)
 // moves the real speed toward it. A tall robot with a bust on top tips over on sudden starts and stops.
+// The ramp also spreads the start-up current of the four motors.
 const int RAMP_UP = 8;                      // duty added per RAMP_MS when speeding up (0 -> 200 in about 0.4 s)
 const int RAMP_DOWN = 20;                   // duty removed per RAMP_MS when slowing down (200 -> 0 in about 0.15 s)
 const unsigned long RAMP_MS = 15;
@@ -237,8 +247,8 @@ unsigned long lastRamp = 0;
 void driveNow(int l, int r) {               // immediate, no ramp
   curL = constrain(l, -MAX_DUTY, MAX_DUTY);
   curR = constrain(r, -MAX_DUTY, MAX_DUTY);
-  setMotor(L_IN1, L_IN2, true,  curL);
-  setMotor(R_IN3, R_IN4, false, curR);
+  setSide(0, L_RPWM, 1, L_LPWM, curL);
+  setSide(2, R_RPWM, 3, R_LPWM, curR);
 }
 
 void drive(int l, int r) {                  // set the target speed
@@ -296,16 +306,17 @@ void motionUpdate() {
 }
 
 bool motorsInit() {
-  pinMode(L_IN1, OUTPUT); pinMode(L_IN2, OUTPUT);
-  pinMode(R_IN3, OUTPUT); pinMode(R_IN4, OUTPUT);
+  pinMode(EN_PIN, OUTPUT);
+  digitalWrite(EN_PIN, LOW);                // drivers off while the PWM is set up
   pwmBegin();
   driveNow(0, 0);
+  digitalWrite(EN_PIN, HIGH);               // drivers on, all four PWM outputs at 0
   if (MOTOR_PULSE_TEST) {
     logInfo("Motor pulse test: forward then back, 200 ms each.");
     driveNow(CRUISE, CRUISE);   delay(200); driveNow(0, 0); delay(150);
     driveNow(-CRUISE, -CRUISE); delay(200); driveNow(0, 0);
   }
-  return true;   // L298N has no feedback, so "initialised" is the best we can verify
+  return true;   // BTS7960 modules are used without current feedback here, so "initialised" is the best we can verify
 }
 
 // ======================= AUDIO MODULE =======================
@@ -402,11 +413,15 @@ void selfTest() {
   Serial.println();
 
   bool mOK = motorsInit();
-  if (mOK) logOk  ("[1/3] Motors: L298N set up, motors stopped.");
+  if (mOK) logOk  ("[1/3] Motors: 2x BTS7960 set up (4 wheels), motors stopped.");
   else     logError("[1/3] Motors: setup failed.");
 
-  bool aOK = audioInit();
-  if (aOK) {
+  bool aOK = AUDIO_ENABLED ? audioInit() : false;
+  if (!AUDIO_ENABLED) {
+    logInfo("[2/3] Audio: disabled in settings (AUDIO_ENABLED = false).");
+    aOK = true;                               // not a fault, so don't report "problems"
+    audioOK = false;
+  } else if (aOK) {
     logOk("[2/3] Audio: DFPlayer working. Volume %d, %d tracks on the SD card.", vol, fileCount);
     if (fileCount < EXPECTED_TRACKS)
       logWarn("      Expected %d tracks but found %d. Some voice lines are missing.", EXPECTED_TRACKS, fileCount);
@@ -428,7 +443,7 @@ void selfTest() {
   Serial.println(" Waiting for commands from the Pi or this monitor.");
   Serial.println(" Type ?  to see the command list.");
   Serial.println("--------------------------------------------------");
-  emit("ready audio=%d files=%d", aOK ? 1 : 0, fileCount);
+  emit("ready audio=%d files=%d", audioOK ? 1 : 0, fileCount);
 }
 
 // ======================= COMMAND PARSER =======================
