@@ -1,0 +1,5 @@
+.DS_Store
+__pycache__/
+*.pyc
+# runtime order data written by the Pi app
+pi/orders.json
